@@ -1,0 +1,41 @@
+name: Publish
+
+# Starts a release of terahub: Actions > Publish > Run workflow, with the version. It takes main of the source repository as it is now,
+# and makes the tag v<version> here. The release runs on that tag, so that signatures name the version.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish, e.g. 0.20.0 or 0.20.0-rc.1
+        required: true
+
+permissions:
+  contents: write # the tag
+  actions: write # start release.yml on it
+
+concurrency: publish
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: terahubid/labs
+          ref: main
+          ssh-key: ${{ secrets.LABS_KEY }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          echo "$VERSION" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?' || { echo "Write the version like 0.20.0"; exit 1; }
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2>&1; then
+            echo "v$VERSION is there already. To try a failed release again, re-run its Release workflow"; exit 1
+          fi
+          sh scripts/release-notes.sh "v$VERSION" > /dev/null
+          # The message of the tag is the commit that the release is built from.
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="v$VERSION" -f message="$(git rev-parse HEAD)" -f object="$GITHUB_SHA" -f type=commit --jq .sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$tag" > /dev/null
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "v$VERSION"

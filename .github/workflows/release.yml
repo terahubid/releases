@@ -1,0 +1,112 @@
+name: Release
+
+# Builds terahub from its private source, signs it and publishes it here, to Homebrew and to ghcr.io/terahubid/terahub.
+# Started by publish.yml on a tag. Runs here because standard runners are free in a public repository.
+#
+# The source is private and this log is not: no tests run here (they pass before the tag is made), nothing of the source is
+# uploaded as an artifact, and nothing goes into a cache. No workflow here may ever start from a pull request.
+#
+# Secrets, both SSH keys that do not expire: LABS_KEY only reads terahubid/labs, TAP_KEY writes to terahubid/homebrew-tap.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  release:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write # the release and its files
+      packages: write # the image
+      id-token: write # the identity cosign signs with
+    steps:
+      - name: Which commit of the source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message)
+          echo "$commit" | grep -qxE '[0-9a-f]{40}'
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: terahubid/labs
+          ref: ${{ steps.source.outputs.commit }}
+          ssh-key: ${{ secrets.LABS_KEY }}
+          persist-credentials: false
+          fetch-depth: 0
+      # GoReleaser builds a tag; the source has it only here.
+      - run: git tag "$GITHUB_REF_NAME"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: sh scripts/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+      - name: Move from the last release to this one, back, and to an empty server
+        run: go build -o "$RUNNER_TEMP/terahub" ./cmd/terahub && sh scripts/check-upgrade.sh "$RUNNER_TEMP/terahub"
+      - uses: sigstore/cosign-installer@v4.1.4
+      - uses: docker/setup-qemu-action@v4
+        with:
+          cache-image: false
+      - uses: docker/setup-buildx-action@v4
+        with:
+          cache-binary: false
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2"
+          args: release --clean --release-notes ${{ runner.temp }}/notes.md
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAP_KEY: ${{ secrets.TAP_KEY }}
+          # A stable tag can sit on the same commit as its last release candidate; build the tag that was asked for.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+
+  # Tries what was published the way people get it: signatures as the operations guide describes, install.sh, and the image.
+  verify:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ github.ref_name }}
+      IDENTITY: https://github.com/${{ github.workflow_ref }}
+      ISSUER: https://token.actions.githubusercontent.com
+    steps:
+      - uses: sigstore/cosign-installer@v4.1.4
+      - name: Files and their signature
+        run: |
+          base=https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG
+          curl -fsSL --remote-name-all "$base/checksums.txt" "$base/checksums.txt.sigstore.json"
+          for f in $(cut -d' ' -f3 checksums.txt); do curl -fsSLO "$base/$f"; done
+          cosign verify-blob checksums.txt --bundle checksums.txt.sigstore.json \
+            --certificate-identity "$IDENTITY" --certificate-oidc-issuer $ISSUER
+          sha256sum --check checksums.txt
+      - name: Docker image and its signature
+        run: |
+          image=ghcr.io/terahubid/terahub:${TAG#v}
+          cosign verify "$image" --certificate-identity "$IDENTITY" --certificate-oidc-issuer $ISSUER > /dev/null
+          docker run -d --name terahub -v data:/data -p 127.0.0.1:8080:8080 \
+            -p 127.0.0.1:9090:9090 -e TERAHUB_METRICS_ADDR=0.0.0.0:9090 "$image"
+          sleep 5
+          docker exec terahub terahub health
+          curl -fsS http://127.0.0.1:9090/metrics | grep "version=\"${TAG#v}\""
+      - name: install.sh
+        run: |
+          curl -fsSL https://terahub.id/install.sh | TERAHUB_VERSION=${TAG#v} sh
+          terahub version | grep "terahub ${TAG#v} "
+      - name: Latest release (a stable tag only)
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: curl -fsSL -o /dev/null -w '%{url_effective}\n' "https://github.com/$GITHUB_REPOSITORY/releases/latest" | grep "/$TAG$"
